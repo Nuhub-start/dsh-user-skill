@@ -46,8 +46,9 @@ export function apply(ctx, config = {}) {
     name: PROVIDER_NAME,
     async list(options = {}) {
       throwIfAborted(options.signal)
-      const entries = await listSkillEntries(skillRoot, options.signal)
-      return entries.map(entry => toCandidate(entry))
+      const { entries, complete } = await listSkillEntries(skillRoot, options.signal, ctx.logger)
+      const candidates = entries.map(entry => toCandidate(entry))
+      return complete ? candidates : { candidates, complete }
     },
     async get(candidate, options = {}) {
       throwIfAborted(options.signal)
@@ -149,9 +150,12 @@ function createSkillTool(skillRoot, invalidate) {
       const input = validateCreateArgs(args)
       const directory = join(skillRoot, input.name)
       const targetPath = join(directory, 'SKILL.md')
-      const existed = await pathExists(targetPath)
-      if (existed && input.overwrite !== true) {
-        throw new Error(`skill "${input.name}" 已存在于 ${targetPath}；如需覆盖请传入 overwrite: true`)
+      const flatPath = join(skillRoot, `${input.name}.md`)
+      const directoryExisted = await pathExists(targetPath)
+      const flatExisted = await flatSkillExists(flatPath, input.name, exec?.signal)
+      const existingPath = directoryExisted ? targetPath : flatExisted ? flatPath : undefined
+      if (existingPath !== undefined && input.overwrite !== true) {
+        throw new Error(`skill "${input.name}" 已存在于 ${existingPath}；如需覆盖请传入 overwrite: true`)
       }
 
       await mkdir(directory, { recursive: true })
@@ -161,11 +165,13 @@ function createSkillTool(skillRoot, invalidate) {
         await writeFile(tempPath, fileText, { encoding: 'utf8' })
         throwIfAborted(exec?.signal)
         await rename(tempPath, targetPath)
+        if (flatExisted) await rm(flatPath, { force: true })
       } catch (error) {
         await rm(tempPath, { force: true }).catch(() => {})
         throw error
       }
       invalidate()
+      const existed = directoryExisted || flatExisted
       return {
         ok: true,
         action: existed ? 'updated' : 'created',
@@ -219,7 +225,7 @@ function listSkillsTool(skillRoot) {
     },
     async execute(_args, exec) {
       throwIfAborted(exec?.signal)
-      const entries = await listSkillEntries(skillRoot, exec?.signal)
+      const { entries } = await listSkillEntries(skillRoot, exec?.signal)
       const skills = entries.map(entry => ({
         name: entry.parsed.name,
         description: entry.parsed.description,
@@ -297,7 +303,7 @@ function listCommand(skillRoot) {
     description: '列出全局用户 skill（所有工作区通用）',
     async handler(invocation) {
       try {
-        const entries = await listSkillEntries(skillRoot, invocation?.signal)
+        const { entries } = await listSkillEntries(skillRoot, invocation?.signal)
         if (entries.length === 0) {
           return { kind: 'success', text: `全局用户 skill 目录为空：${skillRoot}` }
         }
@@ -319,19 +325,21 @@ function listCommand(skillRoot) {
  * Scan the global skill root (one level deep: `<name>/SKILL.md` or `<name>.md`).
  * @param root - absolute skill root.
  * @param signal - optional cancellation signal.
- * @returns parsed skill entries with absolute locators.
+ * @param logger - optional Cordis logger for unreadable entries.
+ * @returns parsed skill entries with absolute locators and whether discovery was complete.
  */
-async function listSkillEntries(root, signal) {
+async function listSkillEntries(root, signal, logger) {
   throwIfAborted(signal)
   let dirents
   try {
     dirents = await readdir(root, { withFileTypes: true })
   } catch (error) {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return []
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { entries: [], complete: true }
     throw error
   }
   const sorted = [...dirents].sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
   const entries = []
+  let complete = true
   for (const dirent of sorted) {
     throwIfAborted(signal)
     if (dirent.name.startsWith('.')) continue
@@ -353,14 +361,37 @@ async function listSkillEntries(root, signal) {
     } else {
       continue
     }
-    const parsed = await loadSkillFile(filePath, signal)
+    let parsed
+    try {
+      parsed = await loadSkillFile(filePath, signal)
+    } catch (error) {
+      if (error?.name === 'AbortError' || signal?.aborted === true) throw error
+      complete = false
+      logger?.warn?.(`dsh-user-skill: failed to read skill file ${filePath}: ${errorMessage(error)}`)
+      continue
+    }
     if (parsed === undefined) continue
     entries.push({
       parsed,
       locator: { path: resolve(filePath), directory: resolve(directory) },
     })
   }
-  return entries
+  return { entries, complete }
+}
+
+/**
+ * Check whether a flat `<name>.md` skill file already declares `skillName`.
+ * @param flatPath - absolute flat skill file path.
+ * @param skillName - requested skill name.
+ * @param signal - optional cancellation signal.
+ * @returns true when the flat file exists and declares the same skill name.
+ */
+async function flatSkillExists(flatPath, skillName, signal) {
+  const parsed = await loadSkillFile(flatPath, signal).catch((error) => {
+    if (error?.name === 'AbortError') throw error
+    return undefined
+  })
+  return parsed?.name === skillName
 }
 
 /**
@@ -546,7 +577,7 @@ function parseFrontmatterScalars(yaml) {
     const key = match[1]
     let rest = (match[2] ?? '').trim()
 
-    if (/^[|>][+-]?\d?$/.test(rest)) {
+    if (/^[|>](?:[+-]?\d?|\d?[+-]?)$/.test(rest)) {
       const folded = rest.startsWith('>')
       const blockLines = []
       while (index < lines.length) {
@@ -568,11 +599,14 @@ function parseFrontmatterScalars(yaml) {
     }
 
     if (rest.startsWith('"')) {
-      try {
-        values.set(key, JSON.parse(rest))
-        continue
-      } catch {
-        // Fall through to a lenient unquote for non-JSON YAML escapes.
+      const quoted = /^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$/.exec(rest)
+      if (quoted !== null) {
+        try {
+          values.set(key, JSON.parse(`"${quoted[1]}"`))
+          continue
+        } catch {
+          // Fall through to a lenient unquote for non-JSON YAML escapes.
+        }
       }
       values.set(key, rest.replace(/^"/, '').replace(/"$/, ''))
       continue
@@ -590,8 +624,10 @@ function parseFrontmatterScalars(yaml) {
 
     const comment = rest.search(/\s#/)
     if (comment >= 0) rest = rest.slice(0, comment).trim()
-    if (rest === 'true') values.set(key, true)
+    if (rest === '' || rest === 'null' || rest === 'Null' || rest === 'NULL' || rest === '~') values.set(key, null)
+    else if (rest === 'true') values.set(key, true)
     else if (rest === 'false') values.set(key, false)
+    else if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(rest)) values.set(key, Number(rest))
     else values.set(key, rest)
   }
   return values
@@ -616,6 +652,8 @@ function booleanValue(data, key) {
   if (!data.has(key)) return undefined
   const value = data.get(key)
   if (typeof value === 'boolean') return value
+  if (value === 1) return true
+  if (value === 0) return false
   if (typeof value === 'string') {
     const normalized = value.toLowerCase()
     if (normalized === 'true' || normalized === 'yes' || normalized === 'on' || normalized === '1') return true
