@@ -23,15 +23,22 @@
     "global"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nuhub-start/dsh-user-skill.git"
+  },
+  "homepage": "https://github.com/Nuhub-start/dsh-user-skill#readme",
+  "bugs": {
+    "url": "https://github.com/Nuhub-start/dsh-user-skill/issues"
+  },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
-    },
-    "engines": {
-      "dsh": ">=0.1.0-rc.1"
     }
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.1.0-rc.1"
   }
 }
