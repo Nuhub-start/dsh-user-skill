@@ -1,0 +1,12 @@
+# Inserts the dsh-user-skill plugin row into a profile's composition.
+#
+# Default global skill directory: $DSH_HOME/USER-SKILL (usually ~/.dsh/USER-SKILL).
+# To use another directory, override this row in your profile's cordis.patch.yml:
+#
+#   - id: user-skill
+#     name: dsh-user-skill
+#     config:
+#       skillRoot: /path/to/USER-SKILL
+- insert:
+    - id: user-skill
+      name: dsh-user-skill
